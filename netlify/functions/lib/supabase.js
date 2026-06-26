@@ -1,10 +1,14 @@
 import { createClient } from '@supabase/supabase-js';
 
-if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_KEY) {
-  throw new Error('Missing SUPABASE_URL or SUPABASE_SERVICE_KEY environment variables');
-}
+// Lazy proxy — defers client creation until first use so process.env is available
+// (Cloudflare Workers sets process.env per-request before any handler runs)
+let _client = null;
 
-export const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_KEY
-);
+export const supabase = new Proxy({}, {
+  get(_, prop) {
+    if (!_client) {
+      _client = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
+    }
+    return _client[prop];
+  },
+});

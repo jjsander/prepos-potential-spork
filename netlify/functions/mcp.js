@@ -1,17 +1,18 @@
 /**
- * PrepOS MCP Server
- * Exposes PrepOS tools to Claude via the Model Context Protocol.
- * 
- * Claude connects to: https://your-site.netlify.app/.netlify/functions/mcp
- * Auth: Authorization: Bearer <MCP_AUTH_TOKEN>
+ * PrepOS MCP Server — Cloudflare Workers compatible
+ *
+ * Implements MCP Streamable HTTP (stateless) transport.
+ * Tool calls are dispatched directly to the other function handlers
+ * (no HTTP round-trip needed in Workers).
  */
 
-import { ok, serverError } from './lib/auth.js';
+import { handler as recipesHandler }  from './recipes.js';
+import { handler as commentsHandler }  from './comments.js';
+import { handler as versionsHandler }  from './versions.js';
+import { handler as suggestHandler }   from './suggest.js';
+import { handler as photosHandler }    from './photos.js';
 
-const BASE_URL = process.env.URL || 'http://localhost:8888';
-const FUNCTIONS = `${BASE_URL}/.netlify/functions`;
-
-// ── Tool definitions (what Claude sees) ──────────────────────────────────────
+// ── Tool definitions ──────────────────────────────────────────────────────────
 
 const TOOLS = [
   {
@@ -196,126 +197,162 @@ const TOOLS = [
   },
 ];
 
-// ── Tool execution router ─────────────────────────────────────────────────────
+// ── Adapter: call a Netlify-style handler directly ────────────────────────────
 
-async function callFunction(fnName, method, params, body) {
-  const url = new URL(`${FUNCTIONS}/${fnName}`);
-  Object.entries(params || {}).forEach(([k, v]) => {
-    if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-  });
-
-  const res = await fetch(url.toString(), {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-
-  return res.json();
+async function callHandler(handler, httpMethod, queryStringParameters = {}, body = null) {
+  const event = {
+    httpMethod,
+    queryStringParameters: Object.fromEntries(
+      Object.entries(queryStringParameters)
+        .filter(([, v]) => v !== undefined && v !== null)
+        .map(([k, v]) => [k, String(v)])
+    ),
+    body: body ? JSON.stringify(body) : null,
+    headers: {},
+  };
+  const result = await handler(event);
+  return JSON.parse(result.body);
 }
 
-async function executeTool(toolName, input) {
-  switch (toolName) {
+// ── Tool dispatch ─────────────────────────────────────────────────────────────
+
+async function executeTool(name, input) {
+  switch (name) {
     case 'search_recipes':
-      return callFunction('recipes', 'GET', input, null);
+      return callHandler(recipesHandler, 'GET', input, null);
 
     case 'get_recipe':
-      return callFunction('recipes', 'GET', { id: input.id }, null);
+      return callHandler(recipesHandler, 'GET', { id: input.id }, null);
 
     case 'create_recipe':
-      return callFunction('recipes', 'POST', {}, input);
+      return callHandler(recipesHandler, 'POST', {}, input);
 
     case 'update_recipe':
-      return callFunction('recipes', 'PUT', {}, input);
+      return callHandler(recipesHandler, 'PUT', {}, input);
 
     case 'delete_recipe':
-      return callFunction('recipes', 'DELETE', { id: input.id }, null);
+      return callHandler(recipesHandler, 'DELETE', { id: input.id }, null);
 
     case 'add_comment':
-      return callFunction('comments', 'POST', {}, input);
+      return callHandler(commentsHandler, 'POST', {}, input);
 
     case 'get_comments':
-      return callFunction('comments', 'GET', { recipe_id: input.recipe_id }, null);
+      return callHandler(commentsHandler, 'GET', { recipe_id: input.recipe_id }, null);
 
     case 'get_versions':
-      return callFunction('versions', 'GET', { recipe_id: input.recipe_id }, null);
+      return callHandler(versionsHandler, 'GET', { recipe_id: input.recipe_id }, null);
 
     case 'revert_version':
-      return callFunction('versions', 'POST', {}, input);
+      return callHandler(versionsHandler, 'POST', {}, input);
 
     case 'suggest_recipes':
-      return callFunction('suggest', 'GET', input, null);
+      return callHandler(suggestHandler, 'GET', input, null);
 
     case 'upload_photo':
-      return callFunction('photos', 'POST', {}, input);
+      return callHandler(photosHandler, 'POST', {}, input);
 
     default:
-      return { error: `Unknown tool: ${toolName}` };
+      return { error: `Unknown tool: ${name}` };
   }
 }
 
-// ── MCP Protocol Handler ──────────────────────────────────────────────────────
+// ── MCP message handler ───────────────────────────────────────────────────────
 
-export const handler = async (event) => {
-  // Handle CORS preflight
-  if (event.httpMethod === 'OPTIONS') {
-    return {
-      statusCode: 204,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      },
-      body: '',
-    };
-  }
+async function handleMcpMessage(message) {
+  const { id, method, params } = message;
 
   try {
-    const request = JSON.parse(event.body || '{}');
-    const { method, params, id } = request;
+    switch (method) {
+      case 'initialize':
+        return {
+          jsonrpc: '2.0', id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'PrepOS', version: '1.0.0' },
+          },
+        };
 
-    // MCP: list available tools
-    if (method === 'tools/list') {
-      return ok({
-        jsonrpc: '2.0',
-        id,
-        result: { tools: TOOLS },
-      });
+      case 'tools/list':
+        return {
+          jsonrpc: '2.0', id,
+          result: { tools: TOOLS },
+        };
+
+      case 'tools/call': {
+        const { name, arguments: args } = params;
+        const result = await executeTool(name, args || {});
+        return {
+          jsonrpc: '2.0', id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          },
+        };
+      }
+
+      case 'notifications/initialized':
+        return null;
+
+      default:
+        return {
+          jsonrpc: '2.0', id,
+          error: { code: -32601, message: `Method not found: ${method}` },
+        };
     }
-
-    // MCP: execute a tool
-    if (method === 'tools/call') {
-      const { name, arguments: args } = params;
-      const result = await executeTool(name, args || {});
-      return ok({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-        },
-      });
-    }
-
-    // MCP: initialize handshake
-    if (method === 'initialize') {
-      return ok({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: '2024-11-05',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'PrepOS', version: '1.0.0' },
-        },
-      });
-    }
-
-    return ok({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: 'Method not found' },
-    });
   } catch (err) {
-    return serverError(err);
+    console.error(`[prepos-mcp] Error (${method}):`, err.message);
+    return {
+      jsonrpc: '2.0', id,
+      error: { code: -32603, message: err.message },
+    };
   }
-};
+}
+
+// ── Request handler (Web Request API) ────────────────────────────────────────
+
+export default async function handler(req) {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      },
+    });
+  }
+
+  if (req.method === 'GET') {
+    return new Response('', {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Access-Control-Allow-Origin': '*',
+      },
+    });
+  }
+
+  if (req.method !== 'POST') {
+    return new Response('Method Not Allowed', { status: 405 });
+  }
+
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    return new Response('Invalid JSON', { status: 400 });
+  }
+
+  const messages = Array.isArray(body) ? body : [body];
+  const responses = (await Promise.all(messages.map(handleMcpMessage))).filter(Boolean);
+  const responseBody = Array.isArray(body) ? responses : responses[0];
+
+  return new Response(JSON.stringify(responseBody), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+}
